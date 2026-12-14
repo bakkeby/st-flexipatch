@@ -698,3 +698,161 @@ sixel_create_clipmask(char *pixels, int width, int height)
 	free(clipdata);
 	return clipmask;
 }
+
+static int
+sixel_strips_overlap(const ImageList *a, const ImageList *b)
+{
+	if (a->y != b->y)
+		return 0;
+	if (a->cw <= 0 || b->cw <= 0)
+		return 1;
+	return (long long)a->x * b->cw < (long long)b->x * b->cw + b->width &&
+	       (long long)a->x * a->cw + a->width > (long long)b->x * a->cw;
+}
+
+static int
+sixel_composite_under(ImageList *top, ImageList *under, Line line, int maxcol)
+{
+	int top_x0, top_x1, under_x0, under_x1, first_col, last_col;
+	int live_x0, live_x1, live_w, src_x_off;
+	int u_x, u_x0, u_x1, u_w, u_h;
+	int dx_top, dx_under, x, y, col;
+	size_t n, total;
+	sixel_color_t *out, *src, *dst, px;
+	const sixel_color_t opaque_black = (sixel_color_t)255 << 24;
+	int has_trans = 0;
+
+	if (top->y != under->y || top->cw != under->cw || top->ch != under->ch ||
+	    top->cw <= 0 || top->ch <= 0)
+		return 0;
+
+	top_x0 = top->x * top->cw;
+	top_x1 = top_x0 + top->width;
+	under_x0 = under->x * under->cw;
+	under_x1 = under_x0 + under->width;
+	if (under_x0 >= top_x1 || top_x0 >= under_x1)
+		return 0;
+
+	/* Clip under's edge columns that have already been erased by text. */
+	first_col = under->x;
+	last_col = under->x + under->cols - 1;
+	if (line) {
+		while (first_col <= last_col && first_col < maxcol && !(line[first_col].mode & ATTR_SIXEL))
+			first_col++;
+		while (last_col >= first_col && last_col < maxcol && !(line[last_col].mode & ATTR_SIXEL))
+			last_col--;
+		if (first_col > last_col)
+			return 1;
+	}
+
+	live_x0 = first_col * under->cw;
+	live_x1 = MIN(under_x1, (last_col + 1) * under->cw);
+	if (live_x0 >= top_x1 || top_x0 >= live_x1)
+		return 0;
+
+	src_x_off = live_x0 - under_x0;
+	live_w = live_x1 - live_x0;
+	u_x = MIN(top->x, first_col);
+	u_x0 = u_x * top->cw;
+	u_x1 = MAX(top_x1, live_x1);
+	u_w = u_x1 - u_x0;
+	u_h = MAX(top->height, under->height);
+
+	if (u_w <= 0 || u_h <= 0 || u_w > DECSIXEL_WIDTH_MAX || u_h > top->ch)
+		return 0;
+
+	/* Ensure top's canvas covers the union box (zero-alloc when top already covers it). */
+	if (u_x == top->x && u_w == top->width && u_h == top->height) {
+		if (!top->transparent)
+			return 1;
+		out = (sixel_color_t *)top->pixels;
+	} else {
+		out = calloc((size_t)u_w * (size_t)u_h, sizeof(sixel_color_t));
+		if (!out)
+			return 0;
+		dx_top = top_x0 - u_x0;
+		for (y = 0; y < top->height; y++) {
+			src = (sixel_color_t *)top->pixels + (size_t)y * top->width;
+			dst = out + (size_t)y * u_w + dx_top;
+			for (x = 0; x < top->width; x++, src++, dst++) {
+				px = *src;
+				*dst = (!top->transparent && px == 0) ? opaque_black : px;
+			}
+		}
+		free(top->pixels);
+		top->pixels = (unsigned char *)out;
+		top->x = u_x;
+		top->width = u_w;
+		top->height = u_h;
+		top->cols = (u_w + top->cw - 1) / top->cw;
+	}
+
+	/* Fill transparent holes in top from live pixels of under. */
+	dx_under = live_x0 - u_x0;
+	for (y = 0; y < under->height; y++) {
+		src = (sixel_color_t *)under->pixels + (size_t)y * under->width + src_x_off;
+		dst = out + (size_t)y * u_w + dx_under;
+		for (x = 0; x < live_w; x++, src++, dst++) {
+			if (*dst != 0)
+				continue;
+			col = first_col + x / under->cw;
+			if (line && col < maxcol && !(line[col].mode & ATTR_SIXEL))
+				continue;
+			px = *src;
+			*dst = (!under->transparent && px == 0) ? opaque_black : px;
+		}
+	}
+
+	total = (size_t)u_w * (size_t)u_h;
+	for (n = 0; n < total; n++) {
+		if (out[n] == 0) {
+			has_trans = 1;
+			break;
+		}
+	}
+	top->transparent = has_trans;
+	return 1;
+}
+
+ImageList *
+sixel_composite_images(ImageList *newimages, int numimages, int y1, int y2, ImageList *tail, int scr, int maxcol)
+{
+	int nrows = MIN(numimages, y2 - y1);
+
+	if (!tail || nrows <= 0)
+		return tail;
+
+	{
+		ImageList *im, *prev, *ov;
+		ImageList *newstrips[nrows];
+		Line line;
+		int i, y, idx;
+
+		for (i = 0, im = newimages; im && i < nrows; im = im->next, i++)
+			newstrips[i] = im;
+
+		/* Walk newest-to-oldest and composite compatible overlapping strips underneath
+		 * the incoming strip so transparent overlays stay bounded while preserving z-order. */
+		for (im = tail; im; im = prev) {
+			prev = im->prev;
+			idx = im->y - y1;
+			if (idx < 0 || idx >= i)
+				continue;
+			for (ov = im->next; ov; ov = ov->next) {
+				if (sixel_strips_overlap(ov, im))
+					break;
+			}
+			if (ov)
+				continue;
+			y = im->y - scr;
+			line = (y >= 0 && y < term.row) ? term.line[y] : NULL;
+			if (sixel_composite_under(newstrips[idx], im, line, maxcol)) {
+				if (im == tail)
+					tail = prev;
+				delete_image(im);
+			}
+		}
+	}
+
+	return tail;
+}
