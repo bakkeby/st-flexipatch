@@ -2638,7 +2638,7 @@ strhandle(void)
 	};
 	#if SIXEL_PATCH
 	ImageList *im, *newimages, *next, *tail = NULL;
-	int i, x1, y1, x2, y2, y, numimages;
+	int i, x1, y1, x2, y2, y, numimages, orig_cols, maxcol;
 	int cx, cy;
 	Line line;
 	#if SCROLLBACK_PATCH || REFLOW_PATCH
@@ -2798,8 +2798,14 @@ strhandle(void)
 			sixel_parser_deinit(&sixel_st);
 			x1 = newimages->x;
 			y1 = newimages->y;
-			x2 = x1 + newimages->cols;
-			y2 = y1 + numimages;
+			orig_cols = newimages->cols;
+			x2 = x1 + orig_cols;
+			y2 = MIN(y1 + numimages, ((!IS_SET(MODE_SIXEL_SDM) && cy <= term.bot) ? term.bot + 1 : term.row) + scr);
+			#if COLUMNS_PATCH && !REFLOW_PATCH
+			maxcol = term.maxcol;
+			#else
+			maxcol = term.col;
+			#endif // COLUMNS_PATCH
 			/* Delete the old images that are covered by the new image(s). We also need
 			 * to check if they have already been deleted before adding the new ones. */
 			if (term.images) {
@@ -2830,6 +2836,7 @@ strhandle(void)
 					}
 					tail = im;
 				}
+				tail = sixel_composite_images(newimages, numimages, y1, y2, tail, scr, maxcol);
 			}
 			if (tail) {
 				tail->next = newimages;
@@ -2837,11 +2844,7 @@ strhandle(void)
 			} else {
 				term.images = newimages;
 			}
-			#if COLUMNS_PATCH && !REFLOW_PATCH
-			x2 = MIN(x2, term.maxcol) - 1;
-			#else
-			x2 = MIN(x2, term.col) - 1;
-			#endif // COLUMNS_PATCH
+			x2 = MIN(x2, maxcol) - 1;
 			if (IS_SET(MODE_SIXEL_SDM)) {
 				/* Sixel display mode: put the sixel in the upper left corner of
 				 * the screen, disable scrolling (the sixel will be truncated if
@@ -2873,7 +2876,7 @@ strhandle(void)
 				}
 				/* if mode 8452 is set, sixel scrolling leaves cursor to right of graphic */
 				if (IS_SET(MODE_SIXEL_CUR_RT))
-					term.c.x = MIN(term.c.x + newimages->cols, term.col-1);
+					term.c.x = MIN(term.c.x + orig_cols, term.col-1);
 			}
 		}
 		#endif // SIXEL_PATCH
