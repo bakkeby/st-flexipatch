@@ -274,10 +274,10 @@ sixel_parser_finalize(sixel_state_t *st, ImageList **newimages, int cx, int cy, 
 	if (!image->data)
 		return -1;
 
-	if (++st->max_x < st->attributed_ph)
+	if (++st->max_x < st->attributed_ph && !st->transparent)
 		st->max_x = st->attributed_ph;
 
-	if (++st->max_y < st->attributed_pv)
+	if (++st->max_y < st->attributed_pv && !st->transparent)
 		st->max_y = st->attributed_pv;
 
 	if (image->use_private_register && image->ncolors > 2 && !image->palette_modified) {
